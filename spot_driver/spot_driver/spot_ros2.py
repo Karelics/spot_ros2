@@ -1529,7 +1529,7 @@ class SpotROS(Node):
             }
             if auto_close_resp.status != map_processing_pb2.ProcessTopologyResponse.STATUS_OK:
                 response.success = False
-                response.message = status_msg_map[auto_close_resp.status]
+                response.message = status_msg_map.get(auto_close_resp.status, f"Unknown status {auto_close_resp.status}.")
                 return response
 
         if request.optimize_anchoring:
@@ -1552,10 +1552,14 @@ class SpotROS(Node):
             }
             if optimize_resp.status != map_processing_pb2.ProcessAnchoringResponse.STATUS_OK:
                 response.success = False
-                response.message = status_msg_map[optimize_resp.status]
+                response.message = status_msg_map.get(optimize_resp.status, f"Unknown status {optimize_resp.status}.")
                 return response
 
         response.success = True
+        if request.close_fiducial_loops or request.close_odometry_loops or request.optimize_anchoring:
+            response.message = "Map optimization succeeded."
+        else:
+            response.message = "Nothing to do: no optimization option was requested."
         return response
 
     def handle_download_map(self, goal_handle ) -> DownloadMapData.Result:
