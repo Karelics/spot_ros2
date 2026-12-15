@@ -85,6 +85,7 @@ import synchros2.process as ros_process
 
 # DEBUG/RELEASE: RELATIVE PATH NOT WORKING IN DEBUG
 # Release
+from spot_driver.cmd_vel_guard import CmdVelGuard
 from spot_driver.ros_helpers import TriggerServiceWrapper, get_from_env_and_fall_back_to_param
 from spot_msgs.action import (  # type: ignore
     ArmSurfaceContact,
@@ -393,6 +394,10 @@ class SpotROS(Node):
 
         self.declare_parameter("estop_timeout", 9.0)
         self.declare_parameter("skip_cmd_vel_if_motor_power_off", False)
+        self.declare_parameter("skip_cmd_vel_if_sitting", False)
+        self.declare_parameter("robot_state_rate", 5.0)
+        self.declare_parameter("sit_intent_grace_s", 3.0)
+        self.declare_parameter("sit_transition_window_s", 10.0)
         self.declare_parameter("cmd_duration", 0.125)
         self.declare_parameter("arm_cmd_duration", 1.0)
         self.declare_parameter("start_estop", False)
@@ -471,6 +476,28 @@ class SpotROS(Node):
             "world_objects": self.get_parameter("world_objects_rate").value,
             "graph_nav_pose": self.get_parameter("graph_nav_pose_rate").value,
         }
+
+        # The cmd_vel guards read the posture from a cached robot state poll instead of calling the robot on every
+        # cmd_vel message. The poll is only enabled when one of the guards is on.
+        self.skip_cmd_vel_if_motor_power_off: bool = self.get_parameter("skip_cmd_vel_if_motor_power_off").value
+        self.skip_cmd_vel_if_sitting: bool = self.get_parameter("skip_cmd_vel_if_sitting").value
+        robot_state_rate: float = self.get_parameter("robot_state_rate").value
+        if self.skip_cmd_vel_if_motor_power_off or self.skip_cmd_vel_if_sitting:
+            if robot_state_rate <= 0.0:
+                robot_state_rate = 5.0
+                self.get_logger().warning(
+                    "robot_state_rate must be positive when a cmd_vel guard is enabled, using 5 Hz"
+                )
+            # AsyncRobotState polls at most as fast as the async task timer and at least at 1 Hz
+            self._cmd_vel_guard = CmdVelGuard(
+                stale_after_s=max(1.0, 3.0 / max(robot_state_rate, 1.0)),
+                sit_intent_grace_s=self.get_parameter("sit_intent_grace_s").value,
+                sit_transition_window_s=self.get_parameter("sit_transition_window_s").value,
+            )
+            self.callbacks["robot_state"] = self._cmd_vel_guard.update_from_robot_state
+            self.rates["robot_state"] = robot_state_rate
+        else:
+            self._cmd_vel_guard = CmdVelGuard()
 
         self.use_velodyne = self.get_parameter("use_velodyne").value
         if self.use_velodyne:
@@ -1366,11 +1393,23 @@ class SpotROS(Node):
     handle_release = TriggerServiceWrapper(SpotWrapper.release, "release")
     handle_stop = TriggerServiceWrapper(SpotWrapper.stop, "stop")
     handle_self_right = TriggerServiceWrapper(SpotWrapper.self_right, "self_right")
-    handle_sit = TriggerServiceWrapper(SpotWrapper.sit, "sit")
-    handle_stand = TriggerServiceWrapper(SpotWrapper.stand, "stand")
+    handle_sit = TriggerServiceWrapper(
+        SpotWrapper.sit,
+        "sit",
+        before=lambda node: node._cmd_vel_guard.note_sit_requested(),
+        after=lambda node, success: None if success else node._cmd_vel_guard.clear_sit_intent(),
+    )
+    handle_stand = TriggerServiceWrapper(
+        SpotWrapper.stand, "stand", before=lambda node: node._cmd_vel_guard.clear_sit_intent()
+    )
     handle_rollover = TriggerServiceWrapper(SpotWrapper.battery_change_pose, "rollover")
     handle_power_on = TriggerServiceWrapper(SpotWrapper.power_on, "power_on")
-    handle_safe_power_off = TriggerServiceWrapper(SpotWrapper.safe_power_off, "power_off")
+    handle_safe_power_off = TriggerServiceWrapper(
+        SpotWrapper.safe_power_off,
+        "power_off",
+        before=lambda node: node._cmd_vel_guard.note_sit_requested(),
+        after=lambda node, success: None if success else node._cmd_vel_guard.clear_sit_intent(),
+    )
 
     # TODO: Neither estop call appears to be functional atm (functions called in wrapper return a "no attribute" error)
     handle_estop_hard = TriggerServiceWrapper(SpotWrapper.assertEStop, "estop/hard", severe=True)
@@ -1418,6 +1457,7 @@ class SpotROS(Node):
             response.success = False
             response.message = "Spot wrapper is undefined"
             return response
+        self._cmd_vel_guard.clear_sit_intent()
         response.success, response.message = self.spot_wrapper.stand(body_height=request.height)
         return response
 
@@ -2503,6 +2543,23 @@ class SpotROS(Node):
                 convert(self.spot_wrapper.get_robot_command_feedback(goal_id).feedback, feedback)
         return feedback
 
+    def _update_sit_intent_from_command(self, proto_command: robot_command_pb2.RobotCommand) -> None:
+        """Tell the cmd_vel guard about sit and stand requests sent as generic robot commands."""
+        if proto_command.HasField("full_body_command"):
+            if proto_command.full_body_command.HasField("safe_power_off_request"):
+                self._cmd_vel_guard.note_sit_requested()
+            return
+        if not proto_command.HasField("synchronized_command"):
+            return
+        synchronized = proto_command.synchronized_command
+        if not synchronized.HasField("mobility_command"):
+            return
+        mobility = synchronized.mobility_command
+        if mobility.HasField("sit_request"):
+            self._cmd_vel_guard.note_sit_requested()
+        elif mobility.HasField("stand_request"):
+            self._cmd_vel_guard.clear_sit_intent()
+
     def handle_robot_command_service(
         self, request: RobotCommandService.Request, response: RobotCommandService.Response
     ) -> RobotCommandService.Response:
@@ -2510,6 +2567,7 @@ class SpotROS(Node):
         convert(request.command, proto_command)
         duration = rclpy.duration.Duration.from_msg(request.duration)
         if self.spot_wrapper is not None:
+            self._update_sit_intent_from_command(proto_command)
             args = (duration.nanoseconds / 1e9,) if duration.nanoseconds else ()
             response.success, response.message, robot_command_id = self.spot_wrapper.robot_command(proto_command, *args)
             if robot_command_id is not None:
@@ -2535,6 +2593,8 @@ class SpotROS(Node):
         ros_command = goal_handle.request.command
         proto_command = robot_command_pb2.RobotCommand()
         convert(ros_command, proto_command)
+
+        self._update_sit_intent_from_command(proto_command)
 
         # Inspect the command and if there are long trajectories, batch them.
         commands = robot_command_util.batch_command(
@@ -2914,18 +2974,41 @@ class SpotROS(Node):
         # self.get_logger().error(f"RETURN FROM HANDLE: {result}")
         return result
 
+    def _is_powered_on_fallback(self) -> bool:
+        """Ask the robot directly if the motors are on. Used only when the cached robot state is stale."""
+        try:
+            return self.spot_wrapper.check_is_powered_on()
+        except Exception as e:  # pylint: disable=broad-except
+            self.get_logger().warning(
+                f"Could not read motor power state: {e}. [5s throttled]", throttle_duration_sec=5.0
+            )
+            return True
+
     def cmd_velocity_callback(self, data: Twist) -> None:
         """Callback for cmd_vel command"""
         if not self.spot_wrapper:
             self.get_logger().info(f"Mock mode, received command vel {data}")
             return
-        skip_cmd_vel = self.get_parameter("skip_cmd_vel_if_motor_power_off").value
-        if skip_cmd_vel and not self.spot_wrapper.check_is_powered_on():
-            self.get_logger().info(
-                "Tried to send velocity command but skip_cmd_vel_if_motor_power_off is set to True, " \
-                "thus preventing movement until motors are manually powered on. [5s throttled]",
-                throttle_duration_sec=5.0)
-            return
+        if self.skip_cmd_vel_if_motor_power_off or self.skip_cmd_vel_if_sitting:
+            decision = self._cmd_vel_guard.evaluate(
+                skip_if_motor_power_off=self.skip_cmd_vel_if_motor_power_off,
+                skip_if_sitting=self.skip_cmd_vel_if_sitting,
+            )
+            if decision.blocked:
+                self.get_logger().info(
+                    f"Ignoring cmd_vel because {decision.reason}. Controlled by the skip_cmd_vel_if_motor_power_off "
+                    "and skip_cmd_vel_if_sitting parameters. [5s throttled]",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            if decision.stale:
+                self.get_logger().warning(
+                    "Robot state poll is stale or has not produced data yet, so the sitting guard is not applied "
+                    "and the motor power guard falls back to asking the robot. [5s throttled]",
+                    throttle_duration_sec=5.0,
+                )
+                if self.skip_cmd_vel_if_motor_power_off and not self._is_powered_on_fallback():
+                    return
 
         self.spot_wrapper.velocity_cmd(
             v_x=data.linear.x,

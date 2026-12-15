@@ -344,12 +344,25 @@ class TriggerServiceWrapper:  # TODO: caching of spot_ros might be funky with mu
     kwargs: Optional[dict | None] = None
 
     def __init__(
-        self, service_func: Callable, service_name: str, *args: Optional[Any], **kwargs: Optional[Any | None]
+        self,
+        service_func: Callable,
+        service_name: str,
+        *args: Optional[Any],
+        before: Optional[Callable[[Any], None]] = None,
+        after: Optional[Callable[[Any, bool], None]] = None,
+        **kwargs: Optional[Any | None],
     ) -> None:
+        """
+        Args:
+            before: Optional hook called with the node right before the wrapped function is called.
+            after: Optional hook called with the node and the success flag after the wrapped function returned.
+        """
         self.service_func = service_func
         self.service_name = service_name
         self.args = args
         self.kwargs = kwargs or {}
+        self.before = before
+        self.after = after
 
     def create_service(self, obj: Any, group: CallbackGroup) -> None:
         self.spot_ros = obj
@@ -372,11 +385,17 @@ class TriggerServiceWrapper:  # TODO: caching of spot_ros might be funky with mu
         if not callable(service_callable):
             service_callable = functools.partial(self.service_func, self.spot_ros.spot_wrapper)
 
+        if self.before is not None:
+            self.before(self.spot_ros)
+
         try:
             # Call the function with predefined arguments
             response.success, response.message = service_callable(*self.args, **self.kwargs)  # type: ignore
         except Exception as e:
             response.success = False
             response.message = f"Error executing {self.service_func}: {str(e)}"
+
+        if self.after is not None:
+            self.after(self.spot_ros, response.success)
 
         return response
